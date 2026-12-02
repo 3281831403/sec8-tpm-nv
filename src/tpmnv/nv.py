@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import copy
 import hmac
-import string
 
 STAGES = ("defined", "written", "read", "locked", "destroyed")
 PERMS = ("ownerwrite", "ownerread", "authwrite", "authread")
+WRITE_PERMS = ("ownerwrite", "authwrite")
+READ_PERMS = ("ownerread", "authread")
 INDEX_MIN = 0x01000000
 INDEX_MAX = 0x017FFFFF
 MAX_SIZE = 2048
-MAX_AUTH = 32
+MIN_AUTH_BYTES = 4
+MAX_AUTH_BYTES = 32
 
 _HEX = set("0123456789abcdef")
 
@@ -25,11 +27,11 @@ def parse_index(text):
     """Validate an NV index name and return its numeric value."""
     if not isinstance(text, str) or len(text) != 8:
         raise ValueError("NV index must be eight hex digits")
-    if any(char not in _HEX and char not in "ABCDEF" for char in text):
+    if any(char not in _HEX for char in text):
         raise ValueError("NV index must be lowercase hex")
     value = int(text, 16)
-    if not INDEX_MIN <= value <= 0x01FFFFFF:
-        raise ValueError("NV index is outside the NV range")
+    if not INDEX_MIN <= value <= INDEX_MAX:
+        raise ValueError("NV index is outside the user-defined NV range")
     return value
 
 
@@ -37,7 +39,10 @@ def parse_auth(text):
     """Validate an authorization value and return it unchanged."""
     if not isinstance(text, str) or not text:
         raise ValueError("authorization value must be a string")
-    if not 8 <= len(text) <= MAX_AUTH * 2:
+    if len(text) % 2:
+        raise ValueError("authorization value must be whole bytes")
+    byte_length = len(text) // 2
+    if not MIN_AUTH_BYTES <= byte_length <= MAX_AUTH_BYTES:
         raise ValueError("authorization value must be four to thirty-two bytes")
     if any(char not in _HEX for char in text):
         raise ValueError("authorization value must be lowercase hex")
@@ -67,7 +72,7 @@ def define_space(owner_auth, spec):
     size = spec.get("size")
     if not isinstance(size, int) or isinstance(size, bool):
         raise ValueError("size must be an integer")
-    if not 1 <= size <= 0x1000:
+    if not 1 <= size <= MAX_SIZE:
         raise ValueError("size is out of range")
     attributes = spec.get("attributes")
     if not isinstance(attributes, (list, tuple)) or not attributes:
@@ -76,14 +81,19 @@ def define_space(owner_auth, spec):
         raise ValueError("unknown NV attribute")
     if len(set(attributes)) != len(attributes):
         raise ValueError("attributes must be unique")
-    if "ownerread" in attributes and "authread" in attributes:
+    present = set(attributes)
+    if "ownerwrite" in present and "authwrite" in present:
+        raise ValueError("ownerwrite and authwrite are mutually exclusive")
+    if "ownerread" in present and "authread" in present:
         raise ValueError("ownerread and authread are mutually exclusive")
-    if not {"ownerwrite", "authwrite"} & set(attributes):
-        raise ValueError("a space needs a write attribute")
+    if not present & set(WRITE_PERMS):
+        raise ValueError("a space needs exactly one write attribute")
+    if not present & set(READ_PERMS):
+        raise ValueError("a space needs exactly one read attribute")
     auth_value = spec.get("auth_value")
     if auth_value is not None:
         parse_auth(auth_value)
-    elif {"authwrite", "authread"} & set(attributes):
+    elif present & {"authwrite", "authread"}:
         raise ValueError("authorized attributes need an authorization value")
     return {
         "index": index,
@@ -98,6 +108,17 @@ def define_space(owner_auth, spec):
     }
 
 
+def _check_auth(state, auth, perm):
+    """Check the authorization value against the owner or space entry."""
+    parse_auth(auth)
+    if perm == "ownerwrite" or perm == "ownerread":
+        expected = state["owner_auth"]
+    else:
+        expected = state["auth_value"] or ""
+    if not hmac.compare_digest(auth, expected):
+        raise ValueError("authorization value does not match")
+
+
 def write_data(space, auth, offset, data):
     """Append data at the current end of the space."""
     state = copy.deepcopy(_live(space))
@@ -108,6 +129,8 @@ def write_data(space, auth, offset, data):
     if not isinstance(offset, int) or isinstance(offset, bool):
         raise ValueError("offset must be an integer")
     written = len(state["data"]) // 2
+    if offset != written:
+        raise ValueError("writes must continue at the current end")
     if not isinstance(data, str) or not data or len(data) % 2:
         raise ValueError("data must be whole lowercase hex bytes")
     if any(char not in _HEX for char in data):
@@ -115,10 +138,7 @@ def write_data(space, auth, offset, data):
     length = len(data) // 2
     if written + length > state["size"]:
         raise ValueError("write exceeds the space size")
-    parse_auth(auth)
-    if "ownerwrite" in state["perms"]:
-        if not hmac.compare_digest(auth, state["owner_auth"]):
-            raise ValueError("owner authorization does not match")
+    _check_auth(state, auth, next(p for p in WRITE_PERMS if p in state["perms"]))
     state["data"] += data
     state["stage"] = "written"
     return state
@@ -136,15 +156,9 @@ def read_data(space, auth, offset, length):
     if not isinstance(length, int) or isinstance(length, bool):
         raise ValueError("length must be an integer")
     written = len(state["data"]) // 2
-    if offset < 0 or length < 1 or offset + length > state["size"]:
+    if offset < 0 or length < 1 or offset + length > written:
         raise ValueError("read is outside the written area")
-    parse_auth(auth)
-    if "ownerread" in state["perms"]:
-        if not hmac.compare_digest(auth, state["owner_auth"]):
-            raise ValueError("owner authorization does not match")
-    elif "authread" in state["perms"]:
-        if not hmac.compare_digest(auth, state["auth_value"] or ""):
-            raise ValueError("space authorization does not match")
+    _check_auth(state, auth, next(p for p in READ_PERMS if p in state["perms"]))
     value = state["data"][offset * 2 : (offset + length) * 2]
     state["stage"] = "read"
     return state, value
@@ -155,6 +169,8 @@ def lock_space(space, auth, what):
     state = copy.deepcopy(_live(space))
     if what not in ("read", "write"):
         raise ValueError("only read or write can be locked")
+    if state["stage"] != "read":
+        raise ValueError("a space can only be locked after a read")
     if state["read_locked"] or state["write_locked"]:
         raise ValueError("the space is already locked")
     parse_auth(auth)
